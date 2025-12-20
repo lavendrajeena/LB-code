@@ -1,0 +1,125 @@
+trigger: none
+
+pool: JeenaPool
+
+parameters:
+  - name: environment
+    displayName: Environment
+    type: string
+    values: 
+     - dev
+     - prod
+
+variables:
+  # Copy the parameter into a runtime variable
+  environment: ${{ parameters.environment }}
+  workDir: $(System.DefaultWorkingDirectory)/environment/$(environment)
+  serviceConnection: JeenaWIF
+
+stages:
+
+# Stage 1: Build
+- stage: BuildStage
+  displayName: Build Stage
+  jobs:
+  - job: TerraformInitPlan
+    displayName: Terraform Init & Plan
+    steps: 
+    # Debug variables
+    - script: |
+        echo "Environment = $(environment)"
+        echo "WorkDir     = $(workDir)"
+        echo "Backend Key = $(environment).terraform.tfstate"
+      displayName: "Debug variables"
+
+    - task: TerraformTask@5
+      displayName: 'Init Terraform code'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        commandOptions: '-reconfigure'
+        workingDirectory: $(workDir)
+        backendServiceArm: $(serviceConnection)
+        backendAzureRmResourceGroupName: 'jeena-rg'
+        backendAzureRmStorageAccountName: 'jeenasa'
+        backendAzureRmContainerName: 'jeenacontainer'
+        backendAzureRmKey: '$(environment).terraform.tfstate'
+    
+    - task: TerraformTask@5
+      displayName: 'Format Terraform code'
+      inputs:
+        provider: 'azurerm'
+        command: 'custom'
+        outputTo: 'console'
+        customCommand: 'fmt'
+        workingDirectory: $(workDir)
+        environmentServiceNameAzureRM: $(serviceConnection)
+
+    - task: TerraformTask@5
+      displayName: 'Validate Terraform code'
+      inputs:
+        provider: 'azurerm'
+        command: 'validate'
+        workingDirectory: $(workDir)
+
+    - task: TerraformTask@5
+      displayName: 'Plan Terraform code'
+      inputs:
+        provider: 'azurerm'
+        command: 'plan'
+        workingDirectory: $(workDir)
+        environmentServiceNameAzureRM: $(serviceConnection)
+
+# Stage 2: Scanning
+- stage: ScanningStage
+  displayName: Scanning
+  dependsOn: BuildStage
+  jobs:
+  - job: TfSec
+    displayName: TF Scan
+    steps: 
+    - task: tfsec@1
+      inputs:
+        version: 'v1.26.0'
+        dir: $(workDir)
+
+  - job: Tflint
+    displayName: TF Lint
+    steps: 
+      - task: PowerShell@2
+        inputs:
+          targetType: 'inline'
+          script: |
+            echo "Run TFLint here"
+            echo "Environment = $(environment)"
+            echo "WorkDir     = $(workDir)"
+
+# Stage 3: Validation
+- stage: ManualApprovalStage
+  displayName: Manual Approval
+  dependsOn: ScanningStage
+  pool: server
+  jobs:
+  - job: DummyJob
+    displayName: Wait for Approval
+    steps:
+      - task: ManualValidation@0
+        inputs:
+          instructions: "Please approve or reject deployment to $(environment)."
+
+# Stage 4: Terraform Apply
+- stage: TerraformApplyStage
+  displayName: Terraform Apply
+  dependsOn: ManualApprovalStage
+  condition: and(succeeded(), eq(variables['Build.SourceBranchName'], 'main'))
+  jobs:
+  - job: TerraformApply
+    displayName: Apply Terraform Code
+    steps: 
+    - task: TerraformTask@5
+      displayName: 'Apply Terraform code'
+      inputs:
+        provider: 'azurerm'
+        command: 'apply'
+        workingDirectory: $(workDir)
+        environmentServiceNameAzureRM: $(serviceConnection)
